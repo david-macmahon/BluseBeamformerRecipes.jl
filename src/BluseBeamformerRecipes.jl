@@ -20,9 +20,13 @@ include("consistency.jl")
 include("cal_solution.jl")
 include("guppiraw.jl")
 include("redisguppi.jl")
+include("session_cal.jl")
 include("targets2bfr.jl")
 
-export run_targets_listener, RecipeConsistencyError, slack_alert
+export run_targets_listener, RecipeConsistencyError, RecipeUnavailableError,
+    slack_alert, parse_alert, configure_handler, restore_session_state,
+    session_start_for, session_cal_solution_key, check_cal_session, cal_ts,
+    SessionState, clear_session_state!
 
 """
     BeamformerRecipe(grh, beam_names, beam_positions; redis, telinfo_file)
@@ -43,7 +47,8 @@ populated:
 function BeamformerRecipes.BeamformerRecipe(
     grh::GuppiRaw.Header, beam_names, beam_positions;
     redis::RedisConnection=RedisConnection(host="redishost"),
-    telinfo_file::AbstractString=joinpath(ENV["HOME"], "telinfo.yml")
+    telinfo_file::AbstractString=joinpath(ENV["HOME"], "telinfo.yml"),
+    session_start::Union{Nothing,Float64}=nothing
 )
     # Get number of beams
     @assert length(beam_names) == size(beam_positions, 2) "beam names and positions size mismatch"
@@ -55,6 +60,13 @@ function BeamformerRecipes.BeamformerRecipe(
     # Read cal_solution from redis, add 65 seconds to `tstart` to account for 60
     # second delay in fetching cal solutions from MeerKAT SDP telstate database.
     calkey = cal_solution_key(redis, subname, tstart+65)
+    # When a session boundary is known (see session_cal.jl), the selected cal
+    # solution must belong to the current session: solutions are published per
+    # session, so a solution older than the session's configure belongs to a
+    # previous configuration and must not be used (the 2026-11-24 failure
+    # mode).  Callers without a session boundary (e.g. reprocessing old data
+    # via raw2bfr) pass `nothing` and get the previous, unscoped behavior.
+    session_start === nothing || check_cal_session(calkey, session_start)
     nants, nchan, ants, cals = cal_solution(redis, calkey)
 
     # Consistency checks: refuse to emit a recipe built from mutually

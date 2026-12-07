@@ -1,9 +1,13 @@
 using BluseBeamformerRecipes
-using BluseBeamformerRecipes: RecipeConsistencyError, check_nants,
-    check_antenna_names, assert_nants_consensus, subarray_nants,
+using BluseBeamformerRecipes: RecipeConsistencyError, RecipeUnavailableError,
+    check_nants, check_antenna_names, assert_nants_consensus, subarray_nants,
     check_scan_timestamp, value_histogram, slack_alert, targets2bfr,
     subarray2grh, cal_solution_key, cal_solution, SLACK_CHANNEL,
-    SLACK_PROXY_CHANNEL
+    SLACK_PROXY_CHANNEL, parse_alert, configure_handler,
+    restore_session_state, session_start_for, session_cal_solution_key,
+    check_cal_session, cal_ts, SessionState, clear_session_state!,
+    SESSION_KEY_PREFIX, SESSION_STATES, UNVERIFIED_ALERTED,
+    refuse_unverified_session!
 using Redis
 using Test
 using Dates
@@ -16,8 +20,10 @@ mutable struct FakeRedis
     lists::Dict{String,Vector{String}}
     zsets::Dict{String,Vector{Pair{Float64,String}}}
     published::Vector{Tuple{String,String}}
+    expirations::Vector{Tuple{String,Int}}
 end
-FakeRedis() = FakeRedis(Dict(), Dict(), Dict(), Tuple{String,String}[])
+FakeRedis() = FakeRedis(Dict(), Dict(), Dict(), Tuple{String,String}[],
+                        Tuple{String,Int}[])
 
 function Redis.hget(fr::FakeRedis, key, field)
     h = get(fr.hashes, String(key), nothing)
@@ -58,6 +64,17 @@ function Redis.publish(fr::FakeRedis, channel, message)
     push!(fr.published, (String(channel), String(message)))
     length(fr.published)
 end
+
+Redis.hset(fr::FakeRedis, key, field, value) =
+    (d = get!(fr.hashes, String(key), Dict{String,String}());
+     d[String(field)] = String(value); true)
+
+Redis.hmset(fr::FakeRedis, key, value) =
+    (fr.hashes[String(key)] =
+         Dict{String,String}(String(k) => String(v) for (k, v) in value); true)
+
+Redis.expire(fr::FakeRedis, key, seconds) =
+    (push!(fr.expirations, (String(key), Int(seconds))); true)
 
 # Helper: set the status hash NANTS value for a hostinst
 function set_status!(fr, hostinst, fields)
@@ -296,6 +313,181 @@ end
         @test channel == "slack-messages"
         @test occursin("refused to emit recipe for `$msg`", text)
         @test occursin("NANTS disagreement across 2 hostinsts", text)
+    end
+
+    @testset "parse_alert" begin
+        @test parse_alert("conf_complete:array_1") == ("array_1", :configure)
+        @test parse_alert("conf_complete:array_1\n") == ("array_1", :configure)
+        @test parse_alert("other alert") === nothing
+        @test parse_alert("") === nothing
+    end
+
+    @testset "cal_ts" begin
+        @test cal_ts("array_1:cal_solutions:20261124T015853Z") ==
+              datetime2unix(DateTime(2026, 11, 24, 1, 58, 53))
+        @test cal_ts("array_1:cal_solutions:BAD") === nothing
+    end
+
+    @testset "check_cal_session" begin
+        start = 1795480000.0  # 2026-11-23T21:46:40Z
+        @test check_cal_session(
+            "array_1:cal_solutions:20261124T015853Z", start) === nothing
+        err = try
+            check_cal_session("array_1:cal_solutions:20261123T172200Z", start)
+            nothing
+        catch e
+            e
+        end
+        @test err isa RecipeConsistencyError
+        @test occursin("does not belong to the current session", err.msg)
+        # Unparseable key names are refused conservatively:
+        @test_throws RecipeConsistencyError check_cal_session("bogus", start)
+    end
+
+    @testset "configure_handler" begin
+        clear_session_state!()
+        fr = FakeRedis()
+        fr.lists["array_1:antennas"] = ["m000", "m001"]
+        configure_handler(fr, "conf_complete:array_1")
+        state = SESSION_STATES["array_1"]
+        @test !state.no_cal && state.antennas == ["m000", "m001"]
+        # The anchor is persisted with a TTL:
+        @test fr.hashes[SESSION_KEY_PREFIX * "array_1"]["antennas"] == "m000,m001"
+        @test (SESSION_KEY_PREFIX * "array_1", 24 * 3600) in fr.expirations
+        # Unrelated alerts are ignored:
+        configure_handler(fr, "unrelated alert")
+        @test length(SESSION_STATES) == 1
+        clear_session_state!()
+    end
+
+    @testset "session_cal_solution_key" begin
+        key = "array_1:cal_solutions:index"
+        session_start = 1795480000.0  # 2026-11-23T21:46:40Z
+        tstart = 1795487200.0         # tstart+65 selects the freshest solution
+        fresh = 1795487241.0 => "array_1:cal_solutions:20261124T015853Z"
+        stale = 1795455312.0 => "array_1:cal_solutions:20261123T172200Z"
+
+        # Session solution selectable: returned immediately, no alerts.
+        clear_session_state!()
+        fr = FakeRedis()
+        fr.zsets[key] = [stale, fresh]
+        SESSION_STATES["array_1"] =
+            SessionState(session_start, String[], false, false, 0)
+        @test session_cal_solution_key(fr, "array_1", session_start,
+                                       tstart) == fresh.second
+        @test isempty(fr.published)
+
+        # Only a previous-session solution: bounded wait, then a latched
+        # refusal with exactly one alert:
+        clear_session_state!()
+        fr = FakeRedis()
+        fr.zsets[key] = [stale]
+        err = try
+            session_cal_solution_key(fr, "array_1", session_start, tstart;
+                                     wait_s=0.2, poll_s=0.05)
+            nothing
+        catch e
+            e
+        end
+        @test err isa RecipeUnavailableError
+        @test SESSION_STATES["array_1"].no_cal
+        @test SESSION_STATES["array_1"].no_cal_scans == 1
+        @test length(fr.published) == 1
+        @test occursin("no telstate cal solution", fr.published[1][2])
+
+        # Latched: immediate refusal, counter increments, no new alert:
+        err = try
+            session_cal_solution_key(fr, "array_1", session_start, tstart)
+            nothing
+        catch e
+            e
+        end
+        @test err isa RecipeUnavailableError
+        @test occursin("latched cal-less", err.msg)
+        @test length(fr.published) == 1
+        @test SESSION_STATES["array_1"].no_cal_scans == 2
+
+        # Recovery: once the session solution appears, the latch clears and
+        # a single recovery alert is published:
+        push!(fr.zsets[key], fresh)
+        @test session_cal_solution_key(fr, "array_1", session_start,
+                                       tstart) == fresh.second
+        @test !SESSION_STATES["array_1"].no_cal
+        @test length(fr.published) == 2
+        @test occursin("arrived after 2 scans withheld", fr.published[2][2])
+
+        # An empty index behaves like a stale-only index:
+        clear_session_state!()
+        fr = FakeRedis()
+        err = try
+            session_cal_solution_key(fr, "array_1", session_start, tstart;
+                                     wait_s=0.1, poll_s=0.05)
+            nothing
+        catch e
+            e
+        end
+        @test err isa RecipeUnavailableError
+        @test length(fr.published) == 1
+        clear_session_state!()
+    end
+
+    @testset "session_start_for and restore_session_state" begin
+        clear_session_state!()
+        fr = FakeRedis()
+        # No live state and no persisted anchor:
+        @test session_start_for(fr, "array_1") === nothing
+        # Persisted anchor with a matching current antenna list is adopted:
+        fr.lists["array_1:antennas"] = ["m000", "m001"]
+        hmset(fr, SESSION_KEY_PREFIX * "array_1",
+              Dict("start" => "1795480000.0", "antennas" => "m000,m001",
+                   "recorded" => "x"))
+        @test restore_session_state(fr, "array_1") == 1795480000.0
+        @test session_start_for(fr, "array_1") == 1795480000.0
+        @test SESSION_STATES["array_1"].start == 1795480000.0
+        # Live state wins over the persisted anchor:
+        SESSION_STATES["array_1"].start = 1795999999.0
+        @test session_start_for(fr, "array_1") == 1795999999.0
+        # A configuration change since the anchor invalidates it:
+        clear_session_state!()
+        fr.lists["array_1:antennas"] = ["m000", "m002"]
+        @test restore_session_state(fr, "array_1") === nothing
+        # An empty current antenna list cannot falsify the anchor -> adopted:
+        delete!(fr.lists, "array_1:antennas")
+        @test restore_session_state(fr, "array_1") == 1795480000.0
+        clear_session_state!()
+    end
+
+    @testset "refuse_unverified_session!" begin
+        clear_session_state!()
+        fr = FakeRedis()
+        err = try
+            refuse_unverified_session!(fr, "array_9")
+            nothing
+        catch e
+            e
+        end
+        @test err isa RecipeUnavailableError
+        @test length(fr.published) == 1
+        # Alerted once per subarray until the next configure:
+        err = try
+            refuse_unverified_session!(fr, "array_9")
+            nothing
+        catch e
+            e
+        end
+        @test err isa RecipeUnavailableError
+        @test length(fr.published) == 1
+        # A configure alert re-arms the alert for that subarray:
+        configure_handler(fr, "conf_complete:array_9")
+        err = try
+            refuse_unverified_session!(fr, "array_9")
+            nothing
+        catch e
+            e
+        end
+        @test err isa RecipeUnavailableError
+        @test length(fr.published) == 2
+        clear_session_state!()
     end
 
 end

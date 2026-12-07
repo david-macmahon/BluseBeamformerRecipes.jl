@@ -56,7 +56,20 @@ function targets2bfr(grh::GuppiRaw.Header, redis, message, outdir,
                   "scan-timestamp consistency check" _module=nothing _file=nothing
         end
         beam_names, beam_positions = gettargets(redis, message; limit=64)
-        bfr = BeamformerRecipe(grh, beam_names, beam_positions; redis=redis, telinfo_file=telinfo_file)
+        # Session-scoped cal interlock: resolve the session anchor (the time
+        # this session's configure completed, learned from the alerts
+        # channel), wait if needed for this session's telstate cal solution,
+        # and refuse -- loudly, once per session -- if it never arrives.
+        # Without a verifiable anchor, refuse rather than risk silently using
+        # a previous session's cal solution.
+        tstart = starttime(grh)
+        session_start = session_start_for(redis, subarray_name)
+        session_start === nothing &&
+            refuse_unverified_session!(redis, subarray_name)
+        session_cal_solution_key(redis, subarray_name, session_start, tstart)
+        bfr = BeamformerRecipe(grh, beam_names, beam_positions; redis=redis,
+                               telinfo_file=telinfo_file,
+                               session_start=session_start)
         mkpath(outdir)
         h5name = joinpath(outdir, "$telescope_name-$subarray_name-$timestamp.bfr5")
         if ispath(h5name)
@@ -101,10 +114,30 @@ function run_targets_listener(args...)
     redis = Redis.RedisConnection(host=redishost)
     sub = open_subscription(redis)
 
+    # Track session boundaries (configure completion) for the session-scoped
+    # cal-solution interlock (see session_cal.jl).
+    subscribe(sub, "alerts", message->begin
+        try
+            configure_handler(redis, message)
+        catch err
+            showerror(stderr, err, catch_backtrace())
+        end
+    end)
+    @info "subscribed to alerts channel for session tracking"
+
     subscribe(sub, "target-selector:targets", message->begin
         @info "got message" message
         try
-            targets2bfr(redis, message, outdir, telinfo_file)
+            # Pin the RAW header at receipt time: the status hashes read by
+            # subarray2grh are overwritten by the next scan's PKTSTART, and
+            # targets messages can arrive ~2 min after scan start, so reading
+            # the header at processing time races the next scan (the
+            # 2026-12-06 delta=120.2 s scan-start-mismatch refusals).  The
+            # header must be captured now, not when processing gets around
+            # to it.
+            subname = split(message*":::", ':')[3]
+            grh = subarray2grh(redis, subname)
+            targets2bfr(grh, redis, message, outdir, telinfo_file)
         catch e
             showerror(stderr, e, catch_backtrace())
         end
