@@ -4,12 +4,13 @@
 const BFR5_CHANNEL = "bfr5_generated"
 
 """
-    notify_bfr5!(redis, path)
+    notify_bfr5!(redis, message)
 
-Publish the full path of a completed bfr5 file on `BFR5_CHANNEL` so that
-per-node recipe stagers can copy it to local storage.  Failures are logged
-and swallowed: a missed notification merely degrades stagers to their NFS
-fallback and must never fail a scan.
+Publish a `BFR5_CHANNEL` notification for a completed bfr5 file (see
+`bfr5_message` for the message format) so that per-node recipe stagers can
+copy it to local storage.  Failures are logged and swallowed: a missed
+notification merely degrades stagers to their NFS fallback and must never
+fail a scan.
 """
 function notify_bfr5!(redis, path)
     try
@@ -19,6 +20,26 @@ function notify_bfr5!(redis, path)
         @warn "failed to publish $BFR5_CHANNEL notification for \"$path\"" err _module=nothing _file=nothing
     end
     nothing
+end
+
+"""
+    bfr5_message(redis, path, subarray_name)
+
+Build the message published on `BFR5_CHANNEL` for a completed bfr5 file:
+the file's full `path`, followed — if the subarray's allocated hostinst list
+(`coordinator:allocated_hosts:<subarray_name>`) is known and non-empty — by
+a space and a comma-separated list of the *host* names (instance suffixes
+stripped, deduplicated, sorted) that run seticore for the subarray.  Per-node
+recipe stagers copy the file only on listed hosts; a message without a host
+list means "stage everywhere", which is the conservative fallback when the
+allocation list is missing.
+"""
+function bfr5_message(redis, path, subarray_name)
+    hostinsts = lrange(redis, "coordinator:allocated_hosts:$subarray_name", 0, -1)
+    isempty(hostinsts) && return String(path)
+    hosts = sort!(unique(map(hi -> String(split(hi, '/')[1]), hostinsts)))
+    isempty(hosts) && return String(path)
+    return string(path, " ", join(hosts, ","))
 end
 
 """
@@ -101,10 +122,14 @@ function targets2bfr(grh::GuppiRaw.Header, redis, message, outdir,
             to_hdf5(h5name, bfr)
         end
         # Tell per-node recipe stagers the bfr5 is complete and available at
-        # h5name.  Published whether freshly written or pre-existing, but only
-        # if the file exists.  Best effort: notify_bfr5! logs and swallows any
-        # failure (stagers fall back to reading this file over NFS).
-        ispath(h5name) && notify_bfr5!(redis, h5name)
+        # h5name, listing the hosts that should stage a copy (the message is
+        # path-only when the allocation list is unavailable, meaning "stage
+        # everywhere").  Published whether freshly written or pre-existing,
+        # but only if the file exists.  Best effort: notify_bfr5! logs and
+        # swallows any failure (stagers fall back to reading this file over
+        # NFS).
+        ispath(h5name) &&
+            notify_bfr5!(redis, bfr5_message(redis, h5name, subarray_name))
     end
 end
 

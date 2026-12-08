@@ -7,7 +7,7 @@ using BluseBeamformerRecipes: RecipeConsistencyError, RecipeUnavailableError,
     restore_session_state, session_start_for, session_cal_solution_key,
     check_cal_session, cal_ts, SessionState, clear_session_state!,
     SESSION_KEY_PREFIX, SESSION_STATES, UNVERIFIED_ALERTED,
-    refuse_unverified_session!, BFR5_CHANNEL, notify_bfr5!
+    refuse_unverified_session!, BFR5_CHANNEL, notify_bfr5!, bfr5_message
 using Redis
 using Test
 using Dates
@@ -332,6 +332,17 @@ end
         # best effort; stagers fall back to reading the file over NFS):
         notify_bfr5!(BrokenRedis(), path)
         @test length(fr.published) == 1
+    end
+
+    @testset "bfr5_message" begin
+        fr = FakeRedis()
+        path = "/home/obs/bfr5/MeerKAT-array_1-20220720T183706Z.bfr5"
+        # No allocation list -> plain path, meaning "stage everywhere":
+        @test bfr5_message(fr, path, "array_1") == path
+        # Allocated hostinsts -> deduplicated, sorted host list appended:
+        fr.lists["coordinator:allocated_hosts:array_1"] =
+            ["blpn66/0", "blpn64/1", "blpn64/0"]
+        @test bfr5_message(fr, path, "array_1") == path * " blpn64,blpn66"
     end
 
     @testset "parse_alert" begin
