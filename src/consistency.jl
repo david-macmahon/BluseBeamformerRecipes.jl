@@ -177,8 +177,8 @@ function check_scan_timestamp(grh, message; tol=120.0)
     abs(delta) <= tol && return
     throw(RecipeConsistencyError(
         "scan start mismatch: raw header pktstart=$(grh[:pktstart]) " *
-        "(starttime $(Dates.format(unix2datetime(st), "yyyymmddTHHMMSSZ")), " *
-        "SYNCTIME $(grh[:synctime])) but targets message $ts_str implies " *
+        "(starttime $(Dates.format(unix2datetime(st), "yyyymmddTHHMMSSZ"))) " *
+        "but targets message $ts_str implies " *
         "pktstart≈$(round(Int, pktidx(grh, msg_ts))) " *
         "(delta=$(round(delta, digits=1)) s ≈ " *
         "$(round(Int, delta / secs_per_pktidx(grh))) pktidx)"))
