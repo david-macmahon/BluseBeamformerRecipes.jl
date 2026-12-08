@@ -1,3 +1,26 @@
+# Channel used to notify per-node recipe stagers (see BluseRawWatch) that a
+# new bfr5 file is complete and available at the published path.  The message
+# is the full path of the bfr5 file.
+const BFR5_CHANNEL = "bfr5_generated"
+
+"""
+    notify_bfr5!(redis, path)
+
+Publish the full path of a completed bfr5 file on `BFR5_CHANNEL` so that
+per-node recipe stagers can copy it to local storage.  Failures are logged
+and swallowed: a missed notification merely degrades stagers to their NFS
+fallback and must never fail a scan.
+"""
+function notify_bfr5!(redis, path)
+    try
+        n = publish(redis, BFR5_CHANNEL, String(path))
+        @debug "published bfr5 notification" path BFR5_CHANNEL subscribers=n
+    catch err
+        @warn "failed to publish $BFR5_CHANNEL notification for \"$path\"" err _module=nothing _file=nothing
+    end
+    nothing
+end
+
 """
     targets2bfr(redis, message, outdir, telinfo_file)
 
@@ -77,6 +100,11 @@ function targets2bfr(grh::GuppiRaw.Header, redis, message, outdir,
         else
             to_hdf5(h5name, bfr)
         end
+        # Tell per-node recipe stagers the bfr5 is complete and available at
+        # h5name.  Published whether freshly written or pre-existing, but only
+        # if the file exists.  Best effort: notify_bfr5! logs and swallows any
+        # failure (stagers fall back to reading this file over NFS).
+        ispath(h5name) && notify_bfr5!(redis, h5name)
     end
 end
 

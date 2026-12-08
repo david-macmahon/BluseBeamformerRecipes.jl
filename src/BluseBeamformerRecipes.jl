@@ -26,7 +26,7 @@ include("targets2bfr.jl")
 export run_targets_listener, RecipeConsistencyError, RecipeUnavailableError,
     slack_alert, parse_alert, configure_handler, restore_session_state,
     session_start_for, session_cal_solution_key, check_cal_session, cal_ts,
-    SessionState, clear_session_state!
+    SessionState, clear_session_state!, BFR5_CHANNEL, notify_bfr5!
 
 """
     BeamformerRecipe(grh, beam_names, beam_positions; redis, telinfo_file)

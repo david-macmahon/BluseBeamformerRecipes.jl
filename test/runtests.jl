@@ -7,7 +7,7 @@ using BluseBeamformerRecipes: RecipeConsistencyError, RecipeUnavailableError,
     restore_session_state, session_start_for, session_cal_solution_key,
     check_cal_session, cal_ts, SessionState, clear_session_state!,
     SESSION_KEY_PREFIX, SESSION_STATES, UNVERIFIED_ALERTED,
-    refuse_unverified_session!
+    refuse_unverified_session!, BFR5_CHANNEL, notify_bfr5!
 using Redis
 using Test
 using Dates
@@ -75,6 +75,11 @@ Redis.hmset(fr::FakeRedis, key, value) =
 
 Redis.expire(fr::FakeRedis, key, seconds) =
     (push!(fr.expirations, (String(key), Int(seconds))); true)
+
+# Stub whose publish always fails, for testing notification failure handling:
+struct BrokenRedis end
+
+Redis.publish(::BrokenRedis, channel, message) = error("redis down")
 
 # Helper: set the status hash NANTS value for a hostinst
 function set_status!(fr, hostinst, fields)
@@ -313,6 +318,20 @@ end
         @test channel == "slack-messages"
         @test occursin("refused to emit recipe for `$msg`", text)
         @test occursin("NANTS disagreement across 2 hostinsts", text)
+    end
+
+    @testset "notify_bfr5!" begin
+        fr = FakeRedis()
+        path = "/home/obs/bfr5/MeerKAT-array_1-20220720T183706Z.bfr5"
+        notify_bfr5!(fr, path)
+        @test length(fr.published) == 1
+        channel, message = fr.published[1]
+        @test channel == BFR5_CHANNEL == "bfr5_generated"
+        @test message == path
+        # Failures are logged and swallowed, never thrown (notification is
+        # best effort; stagers fall back to reading the file over NFS):
+        notify_bfr5!(BrokenRedis(), path)
+        @test length(fr.published) == 1
     end
 
     @testset "parse_alert" begin
