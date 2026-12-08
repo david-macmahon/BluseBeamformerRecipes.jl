@@ -12,24 +12,38 @@ function subarray_name(grh::GuppiRaw.Header)
 end
 
 """
+    secs_per_pktidx(grh::GuppiRaw.Header)
+
+Seconds per PKTIDX for `grh`: `tbin * ntime / piperblk`.
+"""
+function secs_per_pktidx(grh::GuppiRaw.Header)
+    grh[:tbin] * getntime(grh) / grh[:piperblk]
+end
+
+"""
+    pktidx(grh::GuppiRaw.Header, t)
+
+Unix time `t` expressed in PKTIDX units for `grh`, i.e. `(t - SYNCTIME) /
+secs_per_pktidx` (fractional; round for the integer packet index implied by
+an absolute time).
+"""
+function pktidx(grh::GuppiRaw.Header, t)
+    (t - grh[:synctime]) / secs_per_pktidx(grh)
+end
+
+"""
     starttime(grh::GuppiRaw.Header)
 
 Calculate starttime from Header in seconds since the Unix epoch.
 """
 function starttime(grh::GuppiRaw.Header)
     try
-        @info "calculating starttime from GuppiRaw.Header" grh[:tbin] getntime(grh) grh[:piperblk] grh[:pktstart] grh[:synctime]
+        @info "calculating starttime from GuppiRaw.Header" grh[:tbin] getntime(grh) grh[:piperblk] grh[:pktstart] grh[:synctime] isotime=Dates.format(unix2datetime(grh[:synctime] + grh[:pktstart] * secs_per_pktidx(grh)), "yyyymmddTHHMMSSZ")
     catch
         @info "calculating starttime from GuppiRaw.Header" keys(grh)
     end
-    # Calc seconds per block
-    secs_per_blk = grh[:tbin] * getntime(grh)
-
-    # Calc seconds per PKTIDX
-    secs_per_pktidx = secs_per_blk / grh[:piperblk]
-
     # Calc seconds from SYNCTIME to PKTSTART
-    secs_since_synctime = grh[:pktstart] * secs_per_pktidx
+    secs_since_synctime = grh[:pktstart] * secs_per_pktidx(grh)
 
     # Return seconds from UNIX epoch to PKTSTART
     grh[:synctime] + secs_since_synctime

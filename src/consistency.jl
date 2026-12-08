@@ -146,18 +146,21 @@ function assert_nants_consensus(nants_map, subarray)
 end
 
 """
-    check_scan_timestamp(starttime, message; tol=120.0)
+    check_scan_timestamp(grh, message; tol=120.0)
 
-Check the scan start time (unix seconds, computed from the GuppiRaw header)
-against the timestamp embedded in the targets message
+Check the scan start time (computed from the GuppiRaw header) against the
+timestamp embedded in the targets message
 (`targets:<telescope>:<subarray>:<YYYYMMDDTHHMMSSZ>`).  The message timestamp
 comes from the target selector and is independent of the per-node status
 hashes the header was built from, so a large disagreement indicates a stale
 header (e.g. a PKTSTART/SYNCTIME combination hours old, which also mis-selects
 the cal solution).  Throws `RecipeConsistencyError` if the two differ by more
-than `tol` seconds.  Malformed messages are skipped with a warning.
+than `tol` seconds, rendering the disagreement in both ISO time and PKTIDX
+packet units (PKTSTART straight from the header; the message-implied value
+marked with ≈ since it is recomputed).  Malformed messages are skipped with
+a warning.
 """
-function check_scan_timestamp(starttime, message; tol=120.0)
+function check_scan_timestamp(grh, message; tol=120.0)
     parts = split(message*":::", ':')
     length(parts) < 4 && return
     ts_str = parts[4]
@@ -169,11 +172,14 @@ function check_scan_timestamp(starttime, message; tol=120.0)
               "skipping scan-timestamp consistency check" _module=nothing _file=nothing
         return
     end
-    delta = starttime - msg_ts
+    st = starttime(grh)
+    delta = st - msg_ts
     abs(delta) <= tol && return
     throw(RecipeConsistencyError(
-        "scan start mismatch: raw header starttime is " *
-        "$(Dates.format(unix2datetime(starttime), "yyyymmddTHHMMSSZ")) " *
-        "but targets message timestamp is $ts_str " *
-        "(delta=$(round(delta, digits=1)) s)"))
+        "scan start mismatch: raw header pktstart=$(grh[:pktstart]) " *
+        "(starttime $(Dates.format(unix2datetime(st), "yyyymmddTHHMMSSZ")), " *
+        "SYNCTIME $(grh[:synctime])) but targets message $ts_str implies " *
+        "pktstart≈$(round(Int, pktidx(grh, msg_ts))) " *
+        "(delta=$(round(delta, digits=1)) s ≈ " *
+        "$(round(Int, delta / secs_per_pktidx(grh))) pktidx)"))
 end

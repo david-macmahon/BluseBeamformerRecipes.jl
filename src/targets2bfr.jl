@@ -94,7 +94,7 @@ function targets2bfr(grh::GuppiRaw.Header, redis, message, outdir,
         # indicates a stale header, which also mis-selects the cal solution.
         timing_keys = (:tbin, :piperblk, :pktstart, :synctime, :blocsize, :obsnchan)
         if all(k -> haskey(grh, k), timing_keys)
-            check_scan_timestamp(starttime(grh), message)
+            check_scan_timestamp(grh, message)
         else
             @warn "raw header is missing timing fields, skipping " *
                   "scan-timestamp consistency check" _module=nothing _file=nothing

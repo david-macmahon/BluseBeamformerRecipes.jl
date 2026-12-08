@@ -166,11 +166,31 @@ end
         # 2026-11-24 02:26:24Z, the first scan of the bad session:
         msg = "targets:MeerKAT:array_1:20261124T022624Z"
         ts = datetime2unix(DateTime(2026, 11, 24, 2, 26, 24))
-        # Fresh header (~1 s fast, as observed on healthy scans):
-        @test check_scan_timestamp(ts + 0.8, msg) === nothing
+        # Minimal-but-valid header via the status-hash route, chosen so that
+        # secs_per_pktidx = tbin * ntime / piperblk = 1e-6 * 8192 / 8192 is
+        # exactly 1e-6 s (8192 = 2^13, so the float ops are exact):
+        function mkgrh(pktstart)
+            fr = FakeRedis()
+            fr.lists["coordinator:allocated_hosts:array_1"] = ["blpn64/0"]
+            set_status!(fr, "blpn64/0", Dict(
+                "NANTS" => "62",
+                "SYNCTIME" => "1790000000",
+                "PKTSTART" => string(pktstart),
+                "TBIN" => "1e-6",
+                "BLOCSIZE" => "1048576",
+                "OBSNCHAN" => "64",
+                "PIPERBLK" => "8192",
+            ))
+            subarray2grh(fr, "array_1")
+        end
+        synctime = 1790000000.0
+        spe = 1e-6
+        pkt(start) = round(Int, (start - synctime) / spe)
+        # Fresh header (~0.8 s fast, as observed on healthy scans):
+        @test check_scan_timestamp(mkgrh(pkt(ts + 0.8)), msg) === nothing
         # Stale header 4.9 hours behind (the actual failure mode):
         err = try
-            check_scan_timestamp(ts - 17640, msg)
+            check_scan_timestamp(mkgrh(pkt(ts - 17640)), msg)
             nothing
         catch e
             e
@@ -178,14 +198,26 @@ end
         @test err isa RecipeConsistencyError
         @test occursin("20261124T022624Z", err.msg)
         @test occursin("-17640", err.msg)
-        # Stale header 12 hours behind (the PKTSTART=0 case):
-        @test_throws RecipeConsistencyError check_scan_timestamp(ts - 12*3600, msg)
+        # Dual-domain rendering, exact for the round numbers chosen here:
+        @test occursin("pktstart=$(pkt(ts - 17640))", err.msg)
+        @test occursin("pktstart≈$(pkt(ts))", err.msg)
+        @test occursin("≈ -17640000000 pktidx", err.msg)
+        # PKTSTART=0 with hours-stale SYNCTIME (the disarm signature):
+        err0 = try
+            check_scan_timestamp(mkgrh(0), msg)
+            nothing
+        catch e
+            e
+        end
+        @test err0 isa RecipeConsistencyError
+        @test occursin("pktstart=0", err0.msg)
         # Generous tolerance honoured:
-        @test check_scan_timestamp(ts - 100, msg; tol=120) === nothing
-        @test_throws RecipeConsistencyError check_scan_timestamp(ts - 100, msg; tol=60)
-        # Malformed/short messages are skipped:
-        @test check_scan_timestamp(ts, "targets:MeerKAT:array_1:") === nothing
-        @test check_scan_timestamp(ts, "not-a-targets-message") === nothing
+        @test check_scan_timestamp(mkgrh(pkt(ts - 100)), msg; tol=120) === nothing
+        @test_throws RecipeConsistencyError check_scan_timestamp(mkgrh(pkt(ts - 100)), msg; tol=60)
+        # Malformed/short messages are skipped (grh never touched):
+        g = mkgrh(0)
+        @test check_scan_timestamp(g, "targets:MeerKAT:array_1:") === nothing
+        @test check_scan_timestamp(g, "not-a-targets-message") === nothing
     end
 
     @testset "slack_alert format" begin
